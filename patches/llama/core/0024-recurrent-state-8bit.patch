@@ -1,5 +1,5 @@
 diff --git a/common/tosh-plan.cpp b/common/tosh-plan.cpp
-index 7b82d081c..a93bedbe7 100644
+index 715a281eb..2cf60106e 100644
 --- a/common/tosh-plan.cpp
 +++ b/common/tosh-plan.cpp
 @@ -57,16 +57,18 @@ struct moe_info {
@@ -21,7 +21,7 @@ index 7b82d081c..a93bedbe7 100644
      double ram_mib        = 0;
      double wired_mib      = 0;
      double wire_limit_mib = 0;
-@@ -129,16 +131,27 @@ moe_info read_moe_info(const char * path) {
+@@ -128,16 +130,27 @@ double env_mib(const char * k, double d) {
              if (hid >= 0 && gguf_get_kv_type(g, hid) == GGUF_TYPE_ARRAY && il < (int) gguf_get_arr_n(g, hid)) {
                  heads = ((const int32_t *) gguf_get_arr_data(g, hid))[il];
              } else if (hid >= 0 && gguf_get_kv_type(g, hid) == GGUF_TYPE_UINT32) {
@@ -49,9 +49,85 @@ index 7b82d081c..a93bedbe7 100644
          char prefix[PATH_MAX] = {}, shard[PATH_MAX] = {};
          if (llama_split_prefix(prefix, sizeof(prefix), path, 0, mi.n_split) == 0) {
              mi.error = string_format("SPLIT_GGUF_METADATA_ERROR: %s is not the first of %d shards", path, mi.n_split);
-@@ -961,16 +974,23 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
+@@ -525,16 +538,57 @@ static void plan_emit(const tosh_plan & p) {
+     if (dry != nullptr && strcmp(dry, "exit") == 0) {
+         // a caller previews the plan of these exact arguments without loading anything
+         printf("%s\n", tosh_plan_json(p).c_str());
+         fflush(stdout);
+         exit(p.state == TOSH_PLAN_UNSUPPORTED ? 2 : 0);
+     }
+ }
+ 
++// a recurrent state is checkpointed exact when at least this many checkpoints fit, in 8 bits below that
++static constexpr int RS_EXACT_MIN_CHECKPOINTS = 8;
++// what a plan keeps even when the model takes its whole budget: this turn's checkpoints and the last one's
++static constexpr int RS_MIN_CHECKPOINTS = 4;
++
++// sets TOSH_RS_STATE_TYPE for the server when it was not set by hand; returns the checkpoint size it chose
++static double rs_checkpoint_mib(double left_mib, double fixed_mib, double recr_elems, int n_wanted) {
++    const char * rs = getenv("TOSH_RS_STATE_TYPE");
++    if (rs != nullptr || recr_elems <= 0) {
++        const std::string t = rs ? rs : "f32";
++        const double b = t == "f32" ? 4.0 : t == "f16" || t == "bf16" ? 2.0 : 34.0/32.0;
++        return fixed_mib + recr_elems*b/MiB;
++    }
++    const double exact = fixed_mib + recr_elems*4.0/MiB;
++    if (left_mib >= std::min(n_wanted, RS_EXACT_MIN_CHECKPOINTS)*exact) {
++        return exact;
++    }
++    setenv("TOSH_RS_STATE_TYPE", "q8_0", 1);
++    LOG_WRN("%s: %.0f MiB left for checkpoints holds fewer than %d exact ones of %.1f MiB, keeping them in 8 bits\n",
++            __func__, left_mib, RS_EXACT_MIN_CHECKPOINTS, exact);
++    return fixed_mib + recr_elems*34.0/32.0/MiB;
++}
++
++void tosh_plan_checkpoints(common_params & params) {
++    if (params.n_ctx_checkpoints <= 0 || params.model.path.empty()) {
++        return;
++    }
++    const moe_info mi = read_moe_info(params.model.path.c_str(), params.lazy_mode);
++    if (!mi.error.empty() || mi.recr_elems <= 0) {
++        return;
++    }
++    const double left = read_host_info().available_mib - HOST_MARGIN_MIB;
++    const double ckpt = rs_checkpoint_mib(left, 0.0, mi.recr_elems, params.n_ctx_checkpoints);
++    const int fit = (int) std::max(0.0, std::floor(left/ckpt));
++    if (fit < params.n_ctx_checkpoints) {
++        LOG_WRN("%s: %d context checkpoints of %.1f MiB fit in %.0f MiB free, down from %d\n",
++                __func__, fit, ckpt, left, params.n_ctx_checkpoints);
++        params.n_ctx_checkpoints = fit;
++    }
++}
++
+ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
+     // precedence: TOSH_DMOE_* set by hand, then TOSH_AUTO, then --dynamic-moe, then the standard path
+     const char * mode_env = getenv("TOSH_AUTO");
+     g_runtime_default = params.dynamic_moe;
+     if (mode_env == nullptr && params.dynamic_moe) mode_env = "1";
+     if (mode_env == nullptr || strcmp(mode_env, "0") == 0 || strcmp(mode_env, "off") == 0) {
+         return false;
+     }
+@@ -543,16 +597,17 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
+         return false;
+     }
+     std::string force = (strcmp(mode_env, "1") == 0 || strcmp(mode_env, "auto") == 0) ? "" : mode_env;
+     // nodmoe: auto without mixed execution, the retry after the expert bank could not be locked
+     const bool no_dmoe = force == "nodmoe";
+     if (no_dmoe) force.clear();
+ 
+     tosh_plan p;
++    const moe_info mi = read_moe_info(params.model.path.c_str(), params.lazy_mode);
+     p.n_split = mi.n_split; p.model_mib = mi.total_mib; p.warm_floor_mib = mi.warm_floor_mib;
+     if (!mi.error.empty()) {
+         p.state = TOSH_PLAN_UNSUPPORTED; p.mode = "none";
+         p.plan_mode = TOSH_PLAN_MODE_UNSUPPORTED; p.code = tosh_plan_mode_name(p.plan_mode);
+         p.primary_reason = "SPLIT_GGUF_METADATA_ERROR"; p.limiting_resource = "METADATA";
+         p.limits = { "SPLIT_GGUF_METADATA_ERROR", "NO_SAFE_FALLBACK" };
+         p.reason = mi.error;
+         plan_emit(p);
+@@ -931,17 +986,30 @@ bool tosh_plan_apply(common_params & params, tosh_plan * out) {
+     if (sel) p.kv_mib = sel->kv_mib;
      if (p.plan_mode == TOSH_PLAN_MODE_FULL_HOST_DMOE || p.plan_mode == TOSH_PLAN_MODE_BOUNDED_DMOE) {
-         p.coverage_state = p.coverage >= BOUNDED_GOOD_COVERAGE ? "GOOD" : p.coverage >= BOUNDED_MIN_COVERAGE ? "CONSTRAINED" : "REJECT";
          if (p.coverage_state == "CONSTRAINED") p.warnings.push_back("COVERAGE_CONSTRAINED");
      }
      if (sel && sel->mode != "full_gpu" && p.projected_rss_mib == 0) p.projected_rss_mib = hi.self_rss_mib + p.host_required_mib;
@@ -59,13 +135,19 @@ index 7b82d081c..a93bedbe7 100644
      // checkpoints first since they spare re-reading a conversation, and the model before both
      double left = runtime ? p.effective_mib - p.host_required_mib : hi.available_mib - HOST_MARGIN_MIB - p.host_required_mib;
 +    if (sel && (mi.swa_elems > 0 || mi.recr_elems > 0) && params.n_ctx_checkpoints > 0) {
-+        // the server keeps checkpoints of a recurrent state in 8 bits unless told otherwise
-+        const char * rs = getenv("TOSH_RS_STATE_TYPE");
-+        const std::string rs_type = rs ? rs : "q8_0";
-+        const double rs_bytes = rs_type == "f32" ? 4.0 : rs_type == "f16" || rs_type == "bf16" ? 2.0 : 34.0/32.0;
-+        p.checkpoint_mib = mi.swa_elems*(mi.n_swa + sel->ubatch)*ggml_type_size(sel->kv)/ggml_blck_size(sel->kv)/MiB +
-+                           mi.recr_elems*rs_bytes/MiB;
++        const double swa_mib = mi.swa_elems*(mi.n_swa + sel->ubatch)*ggml_type_size(sel->kv)/ggml_blck_size(sel->kv)/MiB;
++        p.checkpoint_mib = rs_checkpoint_mib(left, swa_mib, mi.recr_elems, params.n_ctx_checkpoints);
          p.n_ctx_checkpoints = std::min(params.n_ctx_checkpoints, (int) std::max(0.0, std::floor(left/p.checkpoint_mib)));
++        // the next turn restores one of the last checkpoints, and with none a hybrid model re-reads the whole
++        // conversation: a few come out of what the load leaves to the system
++        const int n_min = std::min(params.n_ctx_checkpoints, RS_MIN_CHECKPOINTS);
++        if (p.n_ctx_checkpoints < n_min) {
++            const double extra = (n_min - p.n_ctx_checkpoints)*p.checkpoint_mib;
++            if (p.projected_left_mib - extra >= HOST_MARGIN_MIB) {
++                p.n_ctx_checkpoints = n_min;
++                p.projected_left_mib -= extra;
++            }
++        }
          if (p.n_ctx_checkpoints < params.n_ctx_checkpoints) p.warnings.push_back("CONTEXT_CHECKPOINTS_REDUCED");
          left -= p.n_ctx_checkpoints*p.checkpoint_mib;
          p.projected_rss_mib += p.n_ctx_checkpoints*p.checkpoint_mib;
@@ -73,11 +155,33 @@ index 7b82d081c..a93bedbe7 100644
          p.n_ctx_checkpoints = params.n_ctx_checkpoints;
      }
      if (sel && params.cache_ram_mib != 0) {
+         const double want = params.cache_ram_mib > 0 ? params.cache_ram_mib : std::max(0.0, left);
+diff --git a/common/tosh-plan.h b/common/tosh-plan.h
+index 430f53fa4..1ddde0698 100644
+--- a/common/tosh-plan.h
++++ b/common/tosh-plan.h
+@@ -122,12 +122,16 @@ struct tosh_plan {
+ const char * tosh_plan_state_name(tosh_plan_state s);
+ const char * tosh_plan_mode_name(tosh_plan_mode m);
+ std::string  tosh_plan_json(const tosh_plan & plan);
+ 
+ // Plans and applies the result to params. Returns false when planning is off or not needed, and
+ // when no plan exists: then out->state is TOSH_PLAN_UNSUPPORTED and the model must not be loaded.
+ bool tosh_plan_apply(common_params & params, tosh_plan * out = nullptr);
+ 
++// For a model the plan did not take: checkpoints of a recurrent state stay exact while enough of them fit in
++// the free memory, and drop to 8 bits otherwise; their number is cut to what fits either way.
++void tosh_plan_checkpoints(common_params & params);
++
+ // Outcome of the load that followed the last plan: READY, PLAN_REFUSED, MODEL_LOAD_FAILED,
+ // ALLOCATION_FAILED or CONTEXT_FAILED, with the measured RSS and VRAM next to the projection.
+ // Written to <TOSH_AUTO_PLAN_FILE>.actual; no-op when nothing was planned.
+ void tosh_plan_report_load(const char * result, const char * detail = nullptr);
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 6c6835640..f35b55917 100644
+index c9a32318e..1862a5c83 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -1185,16 +1185,18 @@ struct ggml_metal_device {
+@@ -1186,16 +1186,18 @@ struct ggml_metal_device {
      // which on AMD accumulates across long runs until transfers crawl
      id<MTLBuffer> stage_buf;
      NSRecursiveLock * stage_lock;   // recursive: a read batch holds it across stage_get calls
@@ -96,7 +200,7 @@ index 6c6835640..f35b55917 100644
      // cached no-copy wraps of host memory regions used as blit sources, so
      // repeated uploads of the same weights don't churn kernel resources
      struct {
-@@ -3837,32 +3839,40 @@ static void ggml_metal_device_stage_batch_flush(ggml_metal_device_t dev) {
+@@ -3900,33 +3902,40 @@ static void ggml_metal_device_stage_batch_flush(ggml_metal_device_t dev) {
      [dev->stage_batch_enc endEncoding];
      [dev->stage_batch_cmd commit];
      [dev->stage_batch_cmd waitUntilCompleted];
@@ -127,7 +231,7 @@ index 6c6835640..f35b55917 100644
      if (dev->props.use_shared_buffers) {
          return;
 +    }
-+    ggml_metal_device_stage_batch_flush(dev);
+     ggml_metal_device_stage_batch_flush(dev);
 +    dev->stage_batch_open = false;
      [dev->stage_lock unlock];
  }
@@ -137,7 +241,7 @@ index 6c6835640..f35b55917 100644
  // a read batch drains every few MiB: larger batches wait less on a desktop host but copy out
  // of the staging buffer slower on a Xeon W one, and 4 MiB was the size that won on both
  static size_t ggml_metal_stage_batch_cap(void) {
-@@ -3877,25 +3887,31 @@ bool ggml_metal_device_stage_get(ggml_metal_device_t dev, struct ggml_metal_buff
+@@ -3941,25 +3950,31 @@ bool ggml_metal_device_stage_get(ggml_metal_device_t dev, struct ggml_metal_buff
          return false;
      }
  
@@ -170,10 +274,10 @@ index 6c6835640..f35b55917 100644
              (typeof(dev->stage_batch_items[0])) { data, dev->stage_batch_used, size };
          dev->stage_batch_used += size;
 diff --git a/include/llama.h b/include/llama.h
-index 19a50437b..2dc7f0d19 100644
+index a1fe18982..d69dd80de 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -926,16 +926,19 @@ extern "C" {
+@@ -900,16 +900,19 @@ extern "C" {
  
  // work only with partial states, such as SWA KV cache or recurrent cache (e.g. Mamba)
  #define LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY 1
@@ -194,10 +298,10 @@ index 19a50437b..2dc7f0d19 100644
  
      LLAMA_API size_t llama_state_seq_get_data_ext(
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 53130e868..187bff861 100644
+index 9213ac1dc..a7fe2f199 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -777,17 +777,16 @@ size_t llama_memory_recurrent::size_p_bytes() const {
+@@ -776,17 +776,16 @@ size_t llama_memory_recurrent::size_p_bytes() const {
              size_p_bytes += ggml_nbytes(p);
          }
      }
@@ -215,7 +319,7 @@ index 53130e868..187bff861 100644
      // Count the number of cells with the specified seq_id
      // Find all the ranges of cells with this seq id (or all, when -1)
      uint32_t cell_range_begin = size;
-@@ -854,17 +853,17 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+@@ -853,17 +852,17 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
      for (const auto & range : cell_ranges_data) {
          cell_count_check += range.second - range.first;
      }
@@ -234,7 +338,7 @@ index 53130e868..187bff861 100644
      uint32_t cell_count;
      io.read(&cell_count, sizeof(cell_count));
  
-@@ -907,43 +906,82 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+@@ -906,43 +905,75 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
                  for (auto seq_id : cell.seq_id) {
                      io.write(&seq_id, sizeof(seq_id));
                  }
@@ -244,11 +348,11 @@ index 53130e868..187bff861 100644
  }
  
 -void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
-+// cached copies of an f32 state are kept in 8 bits: restoring rounds once, the live state stays f32
++// cached copies of an f32 state stay exact by default: a rounded copy changes what the model answers after a restore
 +static ggml_type rs_save_type() {
 +    static const ggml_type t = [] {
 +        const char * e = getenv("TOSH_RS_STATE_TYPE");
-+        const std::string v = e ? e : "q8_0";
++        const std::string v = e ? e : "f32";
 +        return v == "f16" ? GGML_TYPE_F16 : v == "bf16" ? GGML_TYPE_BF16 : v == "q8_0" ? GGML_TYPE_Q8_0 : GGML_TYPE_F32;
 +    }();
 +    return t;
@@ -259,13 +363,6 @@ index 53130e868..187bff861 100644
 +}
 +
 +static void rs_write_small(llama_io_write_i & io, ggml_tensor * t, size_t offset, size_t size, int64_t n_per_row) {
-+    const ggml_type type = rs_save_type();
-+    std::vector<float> f(size/sizeof(float));
-+    ggml_backend_tensor_get(t, f.data(), offset, size);
-+    const int64_t nrows = (int64_t) f.size()/n_per_row;
-+    std::vector<uint8_t> q(ggml_row_size(type, n_per_row)*nrows);
-+    ggml_quantize_chunk(type, f.data(), q.data(), 0, nrows, n_per_row, nullptr);
-+    io.write(q.data(), q.size());
 +}
 +
 +static void rs_read_small(llama_io_read_i & io, ggml_type type, ggml_tensor * t, size_t offset, size_t size, int64_t n_per_row) {
@@ -321,7 +418,7 @@ index 53130e868..187bff861 100644
              io.write(&p_size_row, sizeof(p_size_row));
  
              for (const auto & range : cell_ranges) {
-@@ -953,30 +991,37 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+@@ -952,30 +983,37 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
          }
      }
  
@@ -362,7 +459,7 @@ index 53130e868..187bff861 100644
          for (uint32_t il = 0; il < n_layer; ++il) {
              // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
              if (s_l[il] == nullptr) continue;
-@@ -1131,33 +1176,39 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1130,33 +1168,39 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
      for (uint32_t il = 0; il < n_layer; ++il) {
          // skip null layers
          if (r_l[il] == nullptr) continue;
@@ -406,7 +503,7 @@ index 53130e868..187bff861 100644
              const size_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
              if (p_size_row != p_size_row_ref) {
                  LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
-@@ -1174,34 +1225,40 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1173,34 +1217,40 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
          for (uint32_t il = 0; il < n_layer; ++il) {
              // skip null layers
              if (s_l[il] == nullptr) continue;
@@ -452,10 +549,10 @@ index 53130e868..187bff861 100644
              if (s_l[il] == nullptr) continue;
  
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index 08489a4be..d9a91c1a6 100644
+index 6442fc1c1..59356d2bc 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -128,17 +128,17 @@ private:
+@@ -133,17 +133,17 @@ private:
  
      size_t total_size() const;
  
@@ -475,10 +572,10 @@ index 08489a4be..d9a91c1a6 100644
  
  class llama_memory_recurrent_context : public llama_memory_context_i {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d1af984e6..267536d4a 100644
+index a6059ab38..482495440 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -305,32 +305,32 @@ struct server_slot {
+@@ -340,31 +340,31 @@ struct server_slot {
  
      server_prompt prompt;
  
@@ -502,20 +599,19 @@ index d1af984e6..267536d4a 100644
              return false;
          }
  
--        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-+        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_COMPACT);
-         if (ctx_dft) {
--            llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
-+            llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_COMPACT);
+-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+-        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
++        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_COMPACT);
++        const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_COMPACT) : 0;
+         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
+             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
+             prompt_cache.states.pop_back();
+             return false;
          }
  
          return true;
      }
- 
-     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
-         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
-         if (!res) {
-@@ -2559,18 +2559,18 @@ private:
+@@ -2776,18 +2776,18 @@ private:
  
          cur.id_task = id_task;
  
@@ -531,8 +627,8 @@ index d1af984e6..267536d4a 100644
          // stash the draft's speculative state with the checkpoint
          common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
  
+         slot.prompt.checkpoints.push_back(std::move(ckpt));
+ 
          SLT_TRC(slot,
                  "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                  (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-     }
