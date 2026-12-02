@@ -403,6 +403,11 @@ final class StreamBuffer: @unchecked Sendable {
         return !done && liveness.stalled(now: now)
     }
 
+    func stallReport(now: Date = Date()) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return liveness.report(now: now)
+    }
+
     /// The latest snapshot if it changed since the last take (or the stream
     /// ended); nil when there is nothing new to render.
     func take() -> (reasoning: String, visible: String, speed: Double?, progress: Double?, done: Bool)? {
@@ -437,6 +442,9 @@ private struct AgentRunContext {
 
 @MainActor
 final class ChatStore: ObservableObject {
+    /// Room for the medium reasoning budget and an answer after it.
+    nonisolated static let defaultMaxTokens = 8_192
+
     nonisolated static func reasoningBudget(for effort: String) -> Int? {
         switch effort {
         case "minimal": 128
@@ -450,9 +458,13 @@ final class ChatStore: ObservableObject {
         max(1, UserDefaults.standard.object(forKey: SettingsKeys.chatAgenticMaxTurns) as? Int ?? 10)
     }
 
-    @Published var conversations: [Conversation] = []
+    @Published var conversations: [Conversation] = [] {
+        didSet { stopReadingIfGone() }
+    }
     @Published var projects: [ChatProject] = []
-    @Published var currentID: UUID?
+    @Published var currentID: UUID? {
+        didSet { stopReadingIfGone() }
+    }
     @Published var generating = false {
         didSet { keepAwake = KeepAwake.update(keepAwake, active: generating, reason: "Writing an answer") }
     }
@@ -643,6 +655,13 @@ final class ChatStore: ObservableObject {
 
     var currentIndex: Int? { conversations.firstIndex { $0.id == currentID } }
     var current: Conversation? { currentIndex.map { conversations[$0] } }
+
+    /// A reply read aloud stops once it leaves the chat on screen, since its button goes with it.
+    private func stopReadingIfGone() {
+        guard let id = MessageSpeech.shared.speakingMessageID,
+              current?.messages.contains(where: { $0.id == id }) != true else { return }
+        MessageSpeech.shared.stop()
+    }
 
     func newConversation(in projectID: UUID? = nil) {
         // Reuse an existing empty conversation in the same scope instead of
@@ -1103,6 +1122,8 @@ final class ChatStore: ObservableObject {
                         dropLeadingSpace = accumulator.visible.isEmpty
                     }
                     if let progress = event.progress { buffer.writeProgress(progress) }
+                    // tool call arguments stream without text, and a long one outlasts the text limit
+                    if event.receivedToolCall { buffer.note() }
                     if event.receivedContent {
                         let now = Date()
                         if tFirst == nil { tFirst = now }
@@ -1908,7 +1929,7 @@ final class ChatStore: ObservableObject {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.generating else { return }
                 if stream.stalled() {
-                    self.handleStreamStall()
+                    self.handleStreamStall(reason: stream.stallReport())
                     return
                 }
             }
@@ -1917,11 +1938,12 @@ final class ChatStore: ObservableObject {
 
     /// The engine stopped producing tokens while alive: treat it as a driver
     /// deadlock, stop the engine to free its memory, and tell the user.
-    private func handleStreamStall() {
-        AppLog.chat.error("stream stalled; stopping engine")
+    private func handleStreamStall(reason: String) {
+        AppLog.chat.error("stream stalled, \(reason, privacy: .public); stopping engine")
         task?.cancel()
         task = nil
         watchdog = nil
+        ServerManager.shared.active.note("the chat stopped the engine: \(reason)")
         ServerManager.shared.active.stop()
         lastError = Self.stallMessage(moe: ServerSettings.modelIsMoE(
             at: UserDefaults.standard.string(forKey: SettingsKeys.modelPath) ?? ""))
@@ -2895,7 +2917,7 @@ struct NativeChatView: View {
     @EnvironmentObject var control: ControlPanelState
     @AppStorage(SettingsKeys.chatTemp) private var temperature = 0.7
     @AppStorage(SettingsKeys.chatWidth) private var chatWidth = ChatWidth.standard.rawValue
-    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = 2048
+    @AppStorage(SettingsKeys.chatMaxTokens) private var maxTokens = ChatStore.defaultMaxTokens
     @AppStorage(SettingsKeys.chatSystem) private var systemPrompt = ""
     @AppStorage(SettingsKeys.chatThinking) private var thinkingEnabled = true
     @AppStorage(SettingsKeys.chatReasoningEffort) private var reasoningEffort = "medium"
@@ -2990,6 +3012,10 @@ struct NativeChatView: View {
 
     private var maxTokensIsLarge: Bool {
         contextLimit > 0 && Double(maxTokens) / Double(contextLimit) > 0.5
+    }
+
+    private var reasoningFillsMaxTokens: Bool {
+        thinkingEnabled && (ChatStore.reasoningBudget(for: reasoningEffort) ?? 0) >= maxTokens
     }
 
     /// Levels the loaded model's template validates; the usual four when it
@@ -4000,11 +4026,16 @@ struct NativeChatView: View {
                 Label(loc.t("Tokens de respuesta", "Response tokens"),
                       systemImage: "text.line.last.and.arrowtriangle.forward")
             }
-            .infoTip(loc.t("Máximo de tokens que el modelo puede generar en este turno, incluyendo razonamiento y respuesta visible. No aumenta el contexto. Recomendado: 2.048–4.096.",
-                        "Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 2,048–4,096."))
+            .infoTip(loc.t("Máximo de tokens que el modelo puede generar en este turno, incluyendo razonamiento y respuesta visible. No aumenta el contexto. Recomendado: 8.192; un modelo que razona gasta buena parte en pensar.",
+                        "Maximum tokens the model may generate this turn, including reasoning and visible answer. It does not increase context. Recommended: 8,192; a reasoning model spends much of it thinking."))
             if maxTokensIsLarge {
                 Label(loc.t("Este límite reserva más de la mitad del contexto para una sola respuesta.",
                             "This limit reserves more than half the context for a single response."),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            } else if reasoningFillsMaxTokens {
+                Label(loc.t("El razonamiento puede gastar todo este límite y cortar la respuesta.",
+                            "Reasoning can use up this whole limit and cut the answer."),
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }
